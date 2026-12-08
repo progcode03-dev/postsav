@@ -16,8 +16,13 @@ TAILSCALE = r'C:\Program Files\Tailscale\tailscale.exe' if os.name == 'nt' else 
 TEST_PIN = '933230354043913635'
 
 
-def tailscale(*args):
-    result = subprocess.run([TAILSCALE, *args], capture_output=True, text=True, timeout=120)
+def tailscale(*args, timeout=120):
+    try:
+        result = subprocess.run([TAILSCALE, *args], capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired as error:
+        # `tailscale funnel` waits (forever) for Funnel to be enabled on the tailnet; show its enable link.
+        parts = (error.stdout or '', error.stderr or '')
+        return 1, ''.join(p.decode(errors='replace') if isinstance(p, bytes) else p for p in parts).strip()
     return result.returncode, (result.stdout + result.stderr).strip()
 
 
