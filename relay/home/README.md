@@ -19,6 +19,8 @@ Both listen on localhost only. [Tailscale Funnel](https://tailscale.com/kb/1223/
 
 ## Publish with Tailscale Funnel
 
+After signing in to Tailscale once, `python finish_setup.py` does all of this. It turns on both Funnel ports, tests them, and writes the three Render values to `RENDER_SETTINGS.txt` (git-ignored). By hand:
+
 ```powershell
 tailscale up
 tailscale funnel --bg 8787
