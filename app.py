@@ -22,7 +22,8 @@ from flask import Flask, Response, abort, jsonify, render_template, request, str
 from werkzeug.middleware.proxy_fix import ProxyFix
 import requests
 import yt_dlp
-from media_sources import PINTEREST_HOST, allowed_url, download_to_path, linkedin_post, instagram_post, pinterest_pin_url, pinterest_post
+from media_sources import (PINTEREST_HOST, PinterestBlocked, allowed_url, download_to_path, linkedin_post, instagram_post,
+                           pinterest_pin_url, pinterest_post)
 from limits import DownloadGate, RateLimiter
 from youtube_sources import YouTubeExtractionError, youtube_url, youtube_post, download_youtube
 import seo
@@ -455,6 +456,7 @@ def readyz():
     ready = all(checks.values())
     body = dict(status='ready' if ready else 'degraded', checks=checks, active_downloads=download_gate.active,
                 ffmpeg=HAS_FFMPEG, public_mode=PUBLIC_MODE, legal_contact_configured=bool(CONTACT_EMAIL),
+                pinterest_relay_configured=bool(os.environ.get('PINTEREST_RELAY_URL', '').strip()),
                 youtube_processing=dict(ffmpeg=HAS_FFMPEG,
                                         extractor_version=yt_dlp.version.__version__,
                                         javascript_runtime='node' if shutil.which('node') else 'deno' if shutil.which('deno') else None,
@@ -496,6 +498,9 @@ def info():
         app.logger.warning('Extraction failed for %s: %s', urlsplit(url).hostname, type(err).__name__)
         if isinstance(err, YouTubeExtractionError):
             return youtube_failure(err)
+        if isinstance(err, PinterestBlocked):
+            app.logger.warning('Pinterest failure code=%s relay_configured=%s', err.code, bool(os.environ.get('PINTEREST_RELAY_URL')))
+            return jsonify(error=str(err), code=err.code), err.status
         return jsonify(error=friendly_error(err)), 502
 
 

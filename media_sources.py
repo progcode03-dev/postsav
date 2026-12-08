@@ -17,6 +17,12 @@ PINTEREST_PIN_PATH = re.compile(r'/pin/(?:[^/\s]{0,200}--)?(\d{5,25})/?(?:sent/?
 HEADERS = {'User-Agent': 'Mozilla/5.0', 'Accept-Language': 'en-US,en;q=0.9'}
 
 
+class PinterestBlocked(ValueError):
+    """Pinterest answered with an empty page shell: the pin's data is withheld from this server's connection."""
+    code = 'pinterest_server_blocked'
+    status = 503
+
+
 def allowed_url(url, platform, page=False):
     if not isinstance(url, str):
         return False
@@ -281,17 +287,65 @@ def _pinterest_mp4_from_page(raw, video):
     return found[max(found)] if found else None
 
 
+def pinterest_relay():
+    """Optional operator-managed relay for pin pages: (base URL, key), or None when not configured.
+
+    Pinterest withholds pin data from some hosting providers' connections. PINTEREST_RELAY_URL points at a
+    relay the operator runs (relay/pinterest/worker.js) and PINTEREST_RELAY_KEY is its shared secret. Both
+    come only from the server environment, never from visitors.
+    """
+    base = os.environ.get('PINTEREST_RELAY_URL', '').strip()
+    key = os.environ.get('PINTEREST_RELAY_KEY', '').strip()
+    if not base and not key:
+        return None
+    try:
+        parsed = urlsplit(base)
+        if (parsed.scheme != 'https' or not parsed.hostname or parsed.username or parsed.password
+                or parsed.port not in (None, 443) or parsed.query or parsed.fragment
+                or any(ord(c) <= 32 for c in base) or not re.fullmatch(r'[A-Za-z0-9_-]{32,256}', key)):
+            raise ValueError
+    except ValueError:
+        raise ValueError('The server administrator must correct PINTEREST_RELAY_URL and PINTEREST_RELAY_KEY.') from None
+    return base.rstrip('/'), key
+
+
+def _fetch_via_relay(url, base, key, limit=MAX_FETCH):
+    pin_id = re.fullmatch(r'https://www\.pinterest\.com/pin/(\d{5,25})/', url)
+    if not pin_id:
+        raise ValueError('Paste an individual Pinterest pin link.')
+    with requests.get(f'{base}/pin/{pin_id[1]}/', headers={'X-Relay-Key': key}, timeout=(10, 35),
+                      stream=True, allow_redirects=False) as r:
+        if r.status_code == 401:
+            # The relay reports a wrong key as 401 and Pinterest's own 401 as 403.
+            raise ValueError('The server administrator must correct PINTEREST_RELAY_KEY.')
+        r.raise_for_status()
+        if r.status_code != 200:
+            raise ValueError('The Pinterest relay returned an unexpected response.')
+        chunks, size = [], 0
+        for chunk in r.iter_content(65536):
+            size += len(chunk)
+            if size > limit:
+                raise ValueError('This file exceeds the download size limit.')
+            chunks.append(chunk)
+        return b''.join(chunks), r.headers.get('Content-Type', '').split(';')[0]
+
+
+def _fetch_pin_page(url):
+    relay = pinterest_relay()
+    return _fetch_via_relay(url, *relay) if relay else fetch(url, 'pinterest', page=True)
+
+
 def pinterest_post(url):
     """Extract the original image or video from a public Pinterest pin via its schema.org markup."""
     try:
         try:
-            raw, _ = fetch(url, 'pinterest', page=True)
+            raw, _ = _fetch_pin_page(url)
         except requests.HTTPError as first:
             # Pinterest throttles bursts per IP for a few seconds; one short pause usually clears it.
             if first.response is None or first.response.status_code not in (403, 429):
                 raise
             time.sleep(3)
-            raw, _ = fetch(url, 'pinterest', page=True)
+            raw, _ = _fetch_pin_page(url)
     except requests.HTTPError as err:
         status = err.response.status_code if err.response is not None else 0
         if status in (404, 410):
@@ -305,6 +359,11 @@ def pinterest_post(url):
     head = raw[:400000]
     og_title = _meta_content(head, 'og:title')
     og_image = _meta_content(head, 'og:image')
+    if not posting and not video and not og_image:
+        # A real pin page always carries structured data or a social image. A bare shell means Pinterest is
+        # withholding pins from this server's connection (seen on Render), not that the visitor's link is wrong.
+        raise PinterestBlocked('Pinterest is not sharing pin details with this server right now, so pins cannot be '
+                               'fetched. Your link is fine; please try again later.')
     author = posting.get('author') or (video or {}).get('creator') or {}
     uploader = author.get('name', '') if isinstance(author, dict) else ''
     # Pinterest titles often carry a ' | keyword | keyword' tail; keep just the title itself.

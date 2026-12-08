@@ -84,6 +84,7 @@ The Docker image sets `PUBLIC_MODE=1`. In public mode the app never reads `cooki
 | `TRUSTED_PROXY_HOPS` | 1 | Number of proxies whose `X-Forwarded-For` is trusted for client IPs. Set to 0 when not behind a proxy |
 | `CLIENT_IP_HEADER` | unset | Header holding the real client IP behind a CDN (Render: `CF-Connecting-IP`); invalid values fall back to the socket address |
 | `CONTACT_EMAIL`, `OPERATOR_NAME` | unset | Shown on the legal pages; the pages warn until `CONTACT_EMAIL` is set. `OPERATOR_NAME` is optional |
+| `PINTEREST_RELAY_URL` / `PINTEREST_RELAY_KEY` | unset | Optional relay for Pinterest pin pages (`relay/pinterest/`), for hosts whose connection Pinterest withholds pins from. Set both as Render secrets; the key is 32+ letters, digits, `-` or `_`. `/readyz` reports `pinterest_relay_configured` |
 
 `GET /healthz` is a cheap liveness check for a free uptime monitor; `GET /readyz` checks storage, Redis and reports active downloads. The Gunicorn access log omits query strings, so session tokens are not logged. Rate limits and concurrency caps are per process (one worker).
 
@@ -142,5 +143,7 @@ The UI lists MP4 qualities actually exposed by each video (including 144p throug
 Production Docker includes ffmpeg, Node 22 and `yt-dlp[default]`/EJS. Local use needs ffmpeg on PATH and Node 22+ or Deno 2.3+ for full functionality. Without ffmpeg only exposed combined MP4 formats are offered. Personal Instagram/browser cookies are never reused for YouTube.
 
 YouTube can refuse hosting IPs or require sign-in even when its page is visible in a browser. A supported runtime does not guarantee successful extraction; the service does not bypass these restrictions. See `docs/YOUTUBE.md` for validation results and limitations.
+
+Since late 2026 Pinterest also withholds pin pages from the Render connection: it answers HTTP 200 with an empty page shell. The application reports this as `pinterest_server_blocked` (HTTP 503) instead of blaming the visitor's link. Setting `PINTEREST_RELAY_URL` and `PINTEREST_RELAY_KEY` sends pin-page lookups through an operator-run relay that fetches only `www.pinterest.com/pin/<id>/` pages for callers holding its key. Media files are still downloaded directly from `pinimg.com`. The working relay runs on a home connection and is published with Tailscale Funnel. The same setup provides a YouTube-only proxy for `YOUTUBE_PROXY_URL`; see `relay/home/README.md`. A Cloudflare Worker version (`relay/pinterest/`) was tested and does not work, because Pinterest returns 403 to Workers.
 
 The current Render connection returns YouTube HTTP 429/403 responses. The application reports this as `youtube_server_blocked` (HTTP 503); the public YouTube feature remains unavailable until outbound access is restored. An operator-managed HTTP(S) proxy can be configured through the secret `YOUTUBE_PROXY_URL` environment variable, used for both lookup and download. No proxy is included. See `docs/YOUTUBE.md` for setup and required live verification.

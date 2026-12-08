@@ -128,7 +128,98 @@ class ShortLinkTests(unittest.TestCase):
         get.assert_not_called()
 
 
+def without_relay(test):
+    """Keep an operator's real relay settings from leaking into offline tests."""
+    env = patch.dict(os.environ)
+    env.start()
+    test.addCleanup(env.stop)
+    os.environ.pop('PINTEREST_RELAY_URL', None)
+    os.environ.pop('PINTEREST_RELAY_KEY', None)
+
+
+RELAY = 'https://postsav-pinterest-relay.example.workers.dev'
+RELAY_KEY = 'k' * 43
+
+
+def relay_response(status=200, body=b'', content_type='text/html; charset=utf-8'):
+    response = MagicMock(status_code=status, headers={'Content-Type': content_type})
+    response.__enter__.return_value = response
+    response.iter_content.return_value = [body]
+    response.raise_for_status.side_effect = requests.HTTPError(response=response) if status >= 400 else None
+    return response
+
+
+class RelayTests(unittest.TestCase):
+    def setUp(self):
+        without_relay(self)
+
+    def use_relay(self, url=RELAY, key=RELAY_KEY):
+        os.environ.update(PINTEREST_RELAY_URL=url, PINTEREST_RELAY_KEY=key)
+
+    def test_no_relay_settings_fetch_pinterest_directly(self):
+        self.assertIsNone(media_sources.pinterest_relay())
+        self.assertEqual(extract(page(posting(), video()))['assets'][0]['source'], MP4)
+
+    def test_configured_relay_fetches_only_the_pin_page_with_the_key(self):
+        self.use_relay(RELAY + '/')
+        with patch('media_sources.requests.get', return_value=relay_response(body=page(posting(), video()))) as get, \
+                patch('media_sources.fetch') as direct:
+            post = pinterest_post(PIN_URL)
+        self.assertEqual(post['assets'][0]['source'], MP4)
+        direct.assert_not_called()
+        args, kwargs = get.call_args
+        self.assertEqual(args[0], f'{RELAY}/pin/{PIN_ID}/')
+        self.assertEqual(kwargs['headers'], {'X-Relay-Key': RELAY_KEY})
+        self.assertFalse(kwargs['allow_redirects'])
+
+    def test_wrong_relay_key_is_an_operator_error_not_a_pinterest_one(self):
+        self.use_relay()
+        with patch('media_sources.requests.get', return_value=relay_response(401)):
+            with self.assertRaisesRegex(ValueError, 'must correct PINTEREST_RELAY_KEY'):
+                pinterest_post(PIN_URL)
+
+    def test_invalid_relay_settings_make_no_request(self):
+        for url, key in ((RELAY, ''), ('', RELAY_KEY), ('http://relay.example', RELAY_KEY), (RELAY + '?x=1', RELAY_KEY),
+                         ('https://user:pw@relay.example', RELAY_KEY), (RELAY, 'short'), (RELAY, 'bad key with spaces ' * 3)):
+            self.use_relay(url, key)
+            with patch('media_sources.requests.get') as get, patch('media_sources.fetch') as direct:
+                with self.assertRaisesRegex(ValueError, 'server administrator must correct'):
+                    pinterest_post(PIN_URL)
+            get.assert_not_called()
+            direct.assert_not_called()
+
+    def test_relay_passes_pinterest_throttling_through_the_usual_retry(self):
+        self.use_relay()
+        with patch('media_sources.time.sleep') as pause, \
+                patch('media_sources.requests.get', side_effect=[relay_response(429), relay_response(body=page(posting(), video()))]):
+            self.assertEqual(pinterest_post(PIN_URL)['assets'][0]['source'], MP4)
+        pause.assert_called_once()
+        with patch('media_sources.time.sleep'), patch('media_sources.requests.get', return_value=relay_response(403)):
+            with self.assertRaisesRegex(ValueError, 'limiting requests'):
+                pinterest_post(PIN_URL)
+
+    def test_relay_responses_are_size_limited_and_must_be_plain_200s(self):
+        self.use_relay()
+        huge = relay_response()
+        huge.iter_content.return_value = [b'x' * 65536] * (media_sources.MAX_FETCH // 65536 + 1)
+        with patch('media_sources.requests.get', return_value=huge):
+            with self.assertRaisesRegex(ValueError, 'size limit'):
+                pinterest_post(PIN_URL)
+        with patch('media_sources.requests.get', return_value=relay_response(302)):
+            with self.assertRaisesRegex(ValueError, 'unexpected response'):
+                pinterest_post(PIN_URL)
+
+    def test_relay_that_also_gets_a_shell_reports_the_block(self):
+        self.use_relay()
+        with patch('media_sources.requests.get', return_value=relay_response(body=b'<html><body></body></html>')):
+            with self.assertRaises(media_sources.PinterestBlocked):
+                pinterest_post(PIN_URL)
+
+
 class ExtractionTests(unittest.TestCase):
+    def setUp(self):
+        without_relay(self)
+
     def test_video_pin_uses_the_direct_mp4_and_ignores_the_cover_image(self):
         post = extract(page(posting(), video()))
         self.assertEqual(post['platform'], 'pinterest')
@@ -186,12 +277,20 @@ class ExtractionTests(unittest.TestCase):
         self.assertIn('reduced-size', ' '.join(post['warnings']))
         self.assertEqual(post['title'], 'Modern Tennis Landing Page')
 
-    def test_empty_or_blocked_pages_raise_a_clear_error(self):
-        for html in (b'<html><head><title></title></head><body>shell</body></html>', page(og_image='https://evil.test/x.jpg'),
-                     page(posting(image='https://evil.test/x.png'), og_image='https://evil.test/y.jpg')):
+    def test_pages_without_usable_media_raise_a_clear_error(self):
+        for html in (page(og_image='https://evil.test/x.jpg'), page(posting(image='https://evil.test/x.png'), og_image='https://evil.test/y.jpg')):
             with patch('media_sources.fetch', return_value=(html, 'text/html')):
                 with self.assertRaisesRegex(ValueError, 'No downloadable image or video was exposed'):
                     pinterest_post(PIN_URL)
+
+    def test_an_empty_page_shell_is_reported_as_a_server_block(self):
+        # What Render's connection receives: HTTP 200, but no structured data and no social image.
+        for html in (b'<html><head><title></title></head><body>shell</body></html>', page(og_title='Pinterest', og_image='')):
+            with patch('media_sources.fetch', return_value=(html, 'text/html')):
+                with self.assertRaises(media_sources.PinterestBlocked) as caught:
+                    pinterest_post(PIN_URL)
+            self.assertEqual((caught.exception.code, caught.exception.status), ('pinterest_server_blocked', 503))
+            self.assertIn('Your link is fine', str(caught.exception))
 
     def test_titles_drop_keyword_tails_and_video_marker(self):
         self.assertEqual(extract(page(posting(headline='Cold Outreach | Cold email | Cold call'), video()))['title'], 'Cold Outreach')
@@ -261,6 +360,14 @@ class AppIntegrationTests(unittest.TestCase):
         board = self.client.post('/api/info', json={'url': 'https://www.pinterest.com/someone/a-board/'})
         self.assertEqual(board.status_code, 400)
         self.assertIn('Pinterest', board.json['error'])
+
+    def test_info_reports_a_server_block_as_503_with_a_code(self):
+        blocked = media_sources.PinterestBlocked('Pinterest is not sharing pin details with this server right now.')
+        with patch('app.pinterest_post', side_effect=blocked):
+            response = self.client.post('/api/info', json={'url': PIN_URL})
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.json['code'], 'pinterest_server_blocked')
+        self.assertIn('not sharing pin details', response.json['error'])
 
     def test_download_falls_back_to_reduced_image_only_when_the_original_is_missing(self):
         token = app.remember(self.post)

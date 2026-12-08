@@ -1,0 +1,7 @@
+# Deploy: npx wrangler deploy   (run in this folder)
+# Secret: npx wrangler secret put RELAY_KEY   (the same value goes in PostSav's PINTEREST_RELAY_KEY)
+name = "postsav-pinterest-relay"
+main = "worker.js"
+compatibility_date = "2026-10-01"
+workers_dev = true
+preview_urls = false

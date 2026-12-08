@@ -6,3 +6,7 @@ cookies.txt
 PROJECT_HANDOFF.md
 HANDOFF.md
 RESEARCH.md
+# Home relay runtime files (secrets live in .env, already ignored)
+relay/home/logs/
+relay/home/RENDER_SETTINGS.txt
+relay/pinterest/.wrangler/
