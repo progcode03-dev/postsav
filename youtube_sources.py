@@ -3,6 +3,7 @@ import os
 import re
 from urllib.parse import parse_qs, urlsplit
 
+import requests
 import yt_dlp
 
 
@@ -145,7 +146,7 @@ def format_choices(data, max_file, ffmpeg):
     return choices
 
 
-def youtube_post(url, base_options, max_file, ffmpeg):
+def local_youtube_post(url, base_options, max_file, ffmpeg):
     diagnostic = DiagnosticLogger()
     opts = options(base_options)
     opts['logger'] = diagnostic
@@ -174,7 +175,7 @@ def youtube_post(url, base_options, max_file, ffmpeg):
                              youtube_options=choices)])
 
 
-def download_youtube(post, asset, workdir, base_options, max_file, ffmpeg):
+def local_download_youtube(post, asset, workdir, base_options, max_file, ffmpeg):
     choice = asset['youtube_options'].get(asset.get('selection', ''))
     if not choice:
         raise ValueError('Choose one of the available formats, or fetch the video again.')
@@ -207,3 +208,137 @@ def download_youtube(post, asset, workdir, base_options, max_file, ffmpeg):
         raise ValueError('The selected format could not be prepared within the file limit. Try a lower quality.')
     suffix = f"{choice['resolution']}p" if choice['extension'] == 'mp4' else f"{choice['bitrate']}kbps"
     return path, suffix, 'audio/mpeg' if choice['extension'] == 'mp3' else 'video/mp4'
+
+
+# ---- Optional home YouTube service (relay/home/youtube_service.py) ---------------------------------------------
+# YouTube blocks hosting providers' connections. Running yt-dlp on an operator's home connection works, but
+# tunnelling every yt-dlp request through a proxy takes about a minute. With YOUTUBE_SERVICE_URL set, the lookup
+# and the download each become one request to a service that runs yt-dlp at home.
+
+SERVICE_UNAVAILABLE = 'The YouTube service is temporarily unavailable. Please try again later.'
+
+
+def service_config():
+    """(base URL, key) of the home YouTube service, or None when it is not configured. Server environment only."""
+    base = os.environ.get('YOUTUBE_SERVICE_URL', '').strip()
+    if not base:
+        return None
+    key = os.environ.get('YOUTUBE_SERVICE_KEY', '').strip() or os.environ.get('PINTEREST_RELAY_KEY', '').strip()
+    try:
+        parsed = urlsplit(base)
+        if (parsed.scheme != 'https' or not parsed.hostname or parsed.username or parsed.password
+                or parsed.path not in ('', '/') or parsed.query or parsed.fragment or parsed.port == 0
+                or any(ord(c) <= 32 for c in base) or not re.fullmatch(r'[A-Za-z0-9_-]{32,256}', key)):
+            raise ValueError
+    except ValueError:
+        raise ValueError('The server administrator must correct YOUTUBE_SERVICE_URL and YOUTUBE_SERVICE_KEY.') from None
+    return base.rstrip('/'), key
+
+
+def unavailable(cause, url):
+    return YouTubeExtractionError(SERVICE_UNAVAILABLE, cause, url, code='youtube_service_unavailable', status=503)
+
+
+def service_error(response, url):
+    """Turn an error response from the service into the same exceptions a local lookup raises."""
+    try:
+        data = response.json()
+        message = str(data.get('error') or '')[:300]
+        code = str(data.get('code') or '')
+        detail = str(data.get('detail') or '')
+    except (ValueError, AttributeError):
+        message = code = detail = ''
+    if code == 'youtube_server_blocked':
+        return YouTubeExtractionError(message or 'YouTube is blocking or limiting requests right now.', detail or 'service', url,
+                                      code=code, status=503)
+    if response.status_code in (400, 422) and message:
+        return ValueError(message)
+    if response.status_code == 503 and message:
+        return unavailable('service busy', url)
+    if response.status_code in (401, 403, 404, 429, 500, 502, 503, 504):
+        return unavailable(f'service HTTP {response.status_code}', url)
+    return YouTubeExtractionError(message or 'YouTube could not load this video. It may be unavailable or restricted.',
+                                  detail or f'service HTTP {response.status_code}', url)
+
+
+def _text(value, limit):
+    return value[:limit] if isinstance(value, str) else ''
+
+
+def remote_youtube_post(url, max_file, service):
+    base, key = service
+    try:
+        response = requests.post(f'{base}/info', json={'url': url}, headers={'X-Relay-Key': key}, timeout=(10, 120),
+                                 allow_redirects=False)
+    except requests.RequestException as error:
+        raise unavailable(type(error).__name__, url) from error
+    if response.status_code != 200:
+        raise service_error(response, url)
+    try:
+        data = response.json()
+        asset = data['assets'][0]
+        options = {}
+        for choice_id, choice in asset['youtube_options'].items():
+            if re.fullmatch(r'(?:mp4-[0-9]{3,4}|mp3-[0-9]{3})', choice_id) and isinstance(choice.get('label'), str):
+                estimate = choice.get('estimated_bytes')
+                options[choice_id] = dict(label=_text(choice['label'], 40),
+                                          estimated_bytes=estimate if isinstance(estimate, int) and 0 < estimate <= max_file else None)
+        expected = parse_qs(urlsplit(url).query)['v'][0]
+        if data.get('platform') != 'youtube' or data.get('id') != expected or not options:
+            raise ValueError
+    except (ValueError, KeyError, IndexError, TypeError, AttributeError):
+        raise YouTubeExtractionError('YouTube could not load this video. It may be unavailable or restricted.',
+                                     'malformed service response', url) from None
+    thumbnail = asset.get('thumbnail') if isinstance(asset.get('thumbnail'), str) else None
+    warnings = [_text(w, 400) for w in data.get('warnings', []) if isinstance(w, str)][:3]
+    return dict(platform='youtube', id=expected, url=url, title=_text(data.get('title'), 200) or 'YouTube video',
+                uploader=_text(data.get('uploader'), 200), warnings=warnings,
+                assets=[dict(kind='video', source=url, youtube=True, thumbnail=thumbnail, label='Choose a format and quality',
+                             choices=[dict(id=k, label=v['label'], estimated_bytes=v['estimated_bytes']) for k, v in options.items()],
+                             youtube_options=options)])
+
+
+def remote_download_youtube(post, asset, workdir, max_file, service):
+    base, key = service
+    selection = asset.get('selection', '')
+    if selection not in asset['youtube_options']:
+        raise ValueError('Choose one of the available formats, or fetch the video again.')
+    url = post['url']
+    try:
+        with requests.post(f'{base}/download', json={'url': url, 'selection': selection}, headers={'X-Relay-Key': key},
+                           timeout=(10, 280), stream=True, allow_redirects=False) as response:
+            if response.status_code != 200:
+                raise service_error(response, url)
+            mime = response.headers.get('Content-Type', '')
+            quality = response.headers.get('X-Quality', '')
+            if mime not in ('video/mp4', 'audio/mpeg') or not re.fullmatch(r'[0-9]{3,4}p|[0-9]{3}kbps', quality):
+                raise YouTubeExtractionError('YouTube could not provide the selected format. Fetch the video again or choose a lower quality.',
+                                             'malformed service download', url)
+            path = os.path.join(workdir, 'youtube.' + ('mp3' if mime == 'audio/mpeg' else 'mp4'))
+            total = 0
+            with open(path, 'wb') as out:
+                for chunk in response.iter_content(256 * 1024):
+                    total += len(chunk)
+                    if total > max_file:
+                        raise ValueError('This selection exceeds 250 MB. Choose a lower quality or MP3 bitrate.')
+                    out.write(chunk)
+            expected = response.headers.get('Content-Length')
+            if total == 0 or (expected and expected.isdigit() and int(expected) != total):
+                raise unavailable('incomplete download', url)
+    except requests.RequestException as error:
+        raise unavailable(type(error).__name__, url) from error
+    return path, quality, mime
+
+
+def youtube_post(url, base_options, max_file, ffmpeg):
+    service = service_config()
+    if service:
+        return remote_youtube_post(url, max_file, service)
+    return local_youtube_post(url, base_options, max_file, ffmpeg)
+
+
+def download_youtube(post, asset, workdir, base_options, max_file, ffmpeg):
+    service = service_config()
+    if service:
+        return remote_download_youtube(post, asset, workdir, max_file, service)
+    return local_download_youtube(post, asset, workdir, base_options, max_file, ffmpeg)

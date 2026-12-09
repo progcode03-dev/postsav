@@ -1,4 +1,5 @@
-"""Start both home relays for PostSav: the Pinterest page relay (127.0.0.1:8787) and the YouTube proxy (127.0.0.1:8788).
+"""Start the home relays for PostSav: the Pinterest page relay (127.0.0.1:8787), the YouTube proxy (127.0.0.1:8788)
+and the YouTube service that runs yt-dlp here (127.0.0.1:8790).
 
 Settings come from .env next to this file (git-ignored):
     RELAY_KEY=...                 shared with PostSav's PINTEREST_RELAY_KEY
@@ -21,9 +22,11 @@ sys.path.insert(0, HERE)
 
 import pinterest_relay  # noqa: E402
 import youtube_proxy  # noqa: E402
+import youtube_service  # noqa: E402
 
 PINTEREST_PORT = 8787
 YOUTUBE_PORT = 8788
+SERVICE_PORT = 8790
 
 
 def load_env(path):
@@ -53,6 +56,13 @@ def main():
         raise SystemExit(1)
     threading.Thread(target=pinterest.serve_forever, daemon=True).start()
     logging.getLogger('relays').info('Pinterest relay listening on 127.0.0.1:%d', PINTEREST_PORT)
+    try:
+        service = youtube_service.make_server(SERVICE_PORT, key)
+    except OSError:
+        logging.getLogger('relays').warning('Port %d is in use; the YouTube service is not started.', SERVICE_PORT)
+    else:
+        threading.Thread(target=service.serve_forever, daemon=True).start()
+        logging.getLogger('relays').info('YouTube service listening on 127.0.0.1:%d', SERVICE_PORT)
     asyncio.run(youtube_proxy.serve(YOUTUBE_PORT, user, password))
 
 

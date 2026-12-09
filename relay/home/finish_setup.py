@@ -8,6 +8,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 
 import requests
 
@@ -42,7 +43,8 @@ def main():
     if status.get('BackendState') != 'Running':
         sys.exit('Tailscale is not signed in yet. Run `tailscale up` (or open the Tailscale app) and sign in first.')
     host = status['Self']['DNSName'].rstrip('.')
-    for args in (('funnel', '--bg', '--yes', '8787'), ('funnel', '--bg', '--yes', '--tls-terminated-tcp=8443', 'tcp://127.0.0.1:8788')):
+    for args in (('funnel', '--bg', '--yes', '8787'), ('funnel', '--bg', '--yes', '--tls-terminated-tcp=8443', 'tcp://127.0.0.1:8788'),
+                 ('funnel', '--bg', '--yes', '--https=10000', '8790')):
         code, out = tailscale(*args)
         if code != 0:
             print(out)
@@ -52,12 +54,13 @@ def main():
         'PINTEREST_RELAY_URL': f'https://{host}',
         'PINTEREST_RELAY_KEY': env['RELAY_KEY'],
         'YOUTUBE_PROXY_URL': f"https://{env['YOUTUBE_PROXY_USER']}:{env['YOUTUBE_PROXY_PASSWORD']}@{host}:8443",
+        'YOUTUBE_SERVICE_URL': f'https://{host}:10000',  # the key is PINTEREST_RELAY_KEY; when set, YouTube bypasses the proxy
     }
     path = os.path.join(HERE, 'RENDER_SETTINGS.txt')
     with open(path, 'w', encoding='utf-8') as handle:
         handle.write('Add these on Render: web service > Environment > Add Environment Variable (mark as secret), then Save.\n\n')
         handle.writelines(f'{name}\n{value}\n\n' for name, value in settings.items())
-    print(f'Funnel is on for https://{host} (Pinterest) and {host}:8443 (YouTube proxy).')
+    print(f'Funnel is on for https://{host} (Pinterest), {host}:8443 (YouTube proxy) and {host}:10000 (YouTube service).')
     print(f'Render values written to {path}')
     try:
         page = requests.get(f"{settings['PINTEREST_RELAY_URL']}/pin/{TEST_PIN}/", headers={'X-Relay-Key': env['RELAY_KEY']}, timeout=60)
@@ -69,6 +72,13 @@ def main():
         print('YouTube proxy test:', proxied.status_code, 'OK' if proxied.ok else '')
     except requests.RequestException as error:
         print('YouTube proxy test failed:', type(error).__name__)
+    try:
+        started = time.monotonic()
+        info = requests.post(f"{settings['YOUTUBE_SERVICE_URL']}/info", json={'url': 'https://www.youtube.com/watch?v=jNQXAC9IVRw'},
+                             headers={'X-Relay-Key': env['RELAY_KEY']}, timeout=120)
+        print(f'YouTube service test: {info.status_code} in {time.monotonic() - started:.1f}s', 'OK' if info.ok else '')
+    except requests.RequestException as error:
+        print('YouTube service test failed:', type(error).__name__)
 
 
 if __name__ == '__main__':

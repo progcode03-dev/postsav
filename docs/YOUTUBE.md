@@ -65,3 +65,9 @@ For an authorized proxy, set `YOUTUBE_PROXY_URL` in Render's secret environment 
 After deployment, fetch a known public video through `/youtube-downloader` and download both a small MP4 and an MP3. Verify audio/video playback. `/readyz` only checks dependencies; it does not establish upstream YouTube availability. If `youtube_server_blocked` persists, inspect Render's sanitized logs and resolve access with the hosting/network provider.
 
 The upstream [yt-dlp FAQ on HTTP 429](https://github.com/yt-dlp/yt-dlp/wiki/FAQ#http-error-429-too-many-requests-or-402-payment-required) explains that this response indicates an IP access block.
+
+## Home YouTube service (recommended when the host is blocked)
+
+`relay/home/youtube_service.py` runs this application's own extraction code (`youtube_sources.local_*`) on the operator's PC and exposes two key-protected endpoints, `POST /info` and `POST /download`. Set `YOUTUBE_SERVICE_URL` (for example `https://<machine>.<tailnet>.ts.net:10000`) in Render's secret environment settings; the key defaults to `PINTEREST_RELAY_KEY`, or set `YOUTUBE_SERVICE_KEY`. Measured 2026-12-09 with a 19-second video: lookup 4.4 s locally and 4.8 s over Funnel, download 4 s locally and 6.6 s over Funnel. The same video took 43-53 s to look up through `YOUTUBE_PROXY_URL`, because yt-dlp makes many small requests and each cost about 2.4 s through the tunnel.
+
+The service accepts only single YouTube video links, only format ids the video itself offers, and files up to 250 MB. If the PC is off or the service is unreachable, the site reports `youtube_service_unavailable`. See `relay/home/README.md` for setup.

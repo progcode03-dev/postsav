@@ -1,0 +1,5 @@
+# Extra packages for the home YouTube service (run inside the project's .venv): pip install -r relay/home/requirements.txt
+# Node.js (22+) must also be installed, for yt-dlp's YouTube signature solver.
+yt-dlp[default]>=2026.8.19
+imageio-ffmpeg>=0.5
+requests>=2.32

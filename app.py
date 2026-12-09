@@ -457,6 +457,7 @@ def readyz():
     body = dict(status='ready' if ready else 'degraded', checks=checks, active_downloads=download_gate.active,
                 ffmpeg=HAS_FFMPEG, public_mode=PUBLIC_MODE, legal_contact_configured=bool(CONTACT_EMAIL),
                 pinterest_relay_configured=bool(os.environ.get('PINTEREST_RELAY_URL', '').strip()),
+                youtube_service_configured=bool(os.environ.get('YOUTUBE_SERVICE_URL', '').strip()),
                 youtube_processing=dict(ffmpeg=HAS_FFMPEG,
                                         extractor_version=yt_dlp.version.__version__,
                                         javascript_runtime='node' if shutil.which('node') else 'deno' if shutil.which('deno') else None,
